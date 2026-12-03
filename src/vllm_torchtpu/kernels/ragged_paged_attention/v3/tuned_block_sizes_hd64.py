@@ -292,7 +292,7 @@ def get_tuned_block_sizes(
         case 4:
             # TPUv4 has much smaller VMEM size so we pick fixed block sizes.
             bkv_p, bq = (512 // page_size, 32)
-        case 7:
+        case 7 | 8:
             bkv_p, bq = (4096 // page_size, 32)
         case _:
             bkv_p, bq = (2048 // page_size, 32)
