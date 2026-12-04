@@ -84,6 +84,7 @@ def test_parse_like_env_vars():
         {"contiguous_alloc_scan_factor": True},
         {"contiguous_alloc_scan_factor": 2.5},
         {"contiguous_alloc_scan_factor": "+3"},
+        {"max_inflight_load_mib": "1.0"},
     ],
 )
 def test_bad_values_raise(extra):
@@ -94,7 +95,9 @@ def test_bad_values_raise(extra):
 @pytest.mark.parametrize(
     "extra, match",
     [
+        ({"max_inflight_store_mib": -1}, "max_inflight_store_mib must be >= 0"),
         ({"contiguous_alloc_scan_factor": "-3"}, "contiguous_alloc_scan_factor"),
+        ({"max_inflight_load_runs": 12}, "max_inflight_load_runs needs"),
     ],
 )
 def test_values_that_cannot_take_effect_raise(extra, match):
@@ -480,10 +483,22 @@ def test_scheduler_bounds_the_scan_by_the_write_back_window(restore_block_pool):
 _SERVED = {
     "host_order_dma": True,
     "contiguous_alloc_scan_factor": 3,
+    "max_inflight_load_mib": 128,
+    "max_inflight_store_mib": 16,
+    "max_inflight_load_runs": 12,
 }
 
 
-def test_spec_parses_the_keys_and_hands_them_to_the_manager():
+# (world size, device block size, load sub-blocks, store sub-blocks) for
+# 1 MiB of KV per worker per 16-token kernel block: a sub-block holds
+# 1 MiB / (device block / 16), so 128 MiB and 16 MiB are these counts.
+@pytest.mark.parametrize(
+    "world_size,device_block,load_sub_blocks,store_sub_blocks",
+    [(1, 16, 128, 16), (2, 64, 512, 64)],
+)
+def test_spec_parses_the_keys_and_hands_them_to_the_manager(
+    world_size, device_block, load_sub_blocks, store_sub_blocks
+):
     from unittest.mock import MagicMock, patch
 
     from vllm_torchtpu.offload import raiden_store as rs
@@ -496,14 +511,16 @@ def test_spec_parses_the_keys_and_hands_them_to_the_manager():
     config.cache.blocks_per_chunk = 1
     config.parallel.dcp_size = 1
     config.parallel.pcp_size = 1
-    config.parallel.world_size = 1
+    config.parallel.world_size = world_size
     config.parallel.pp_size = 1
     config.extra_config = {"cpu_bytes_to_use": 1 << 30, **_SERVED}
     config.worker_kv_bytes_per_block = 1 << 20
     config.groups = []
     with (
         patch.object(
-            rs, "resolve_kernel_geometry", return_value=(16, (1, 1), None, 16)
+            rs,
+            "resolve_kernel_geometry",
+            return_value=(16, (1, 1), None, device_block),
         ),
         patch.object(rs, "resolve_block_major_contract", return_value=None),
         patch.object(rs, "derive_offload_namespace", return_value=b"ns"),
@@ -514,3 +531,6 @@ def test_spec_parses_the_keys_and_hands_them_to_the_manager():
         spec.get_manager()
     kwargs = manager_cls.call_args.kwargs
     assert kwargs["host_order_dma"] is True
+    assert kwargs["max_inflight_load_sub_blocks"] == load_sub_blocks
+    assert kwargs["max_inflight_store_sub_blocks"] == store_sub_blocks
+    assert kwargs["max_inflight_load_runs"] == 12
