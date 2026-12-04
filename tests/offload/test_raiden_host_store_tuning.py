@@ -60,6 +60,13 @@ def test_defaults_are_off():
     assert tuning.non_default() == {}
 
 
+def test_non_default_names_the_keys_the_startup_log_reports():
+    tuning = HostStoreTuning.from_extra_config(
+        {"host_order_dma": True, "lru_refresh": 2, "max_inflight_store_mib": 0}
+    )
+    assert tuning.non_default() == {"host_order_dma": True, "lru_refresh": 2}
+
+
 def test_parse_like_env_vars():
     tuning = HostStoreTuning.from_extra_config(
         {"host_order_dma": "1", "contiguous_alloc_scan_factor": "3"}
@@ -97,6 +104,7 @@ def test_bad_values_raise(extra):
     [
         ({"max_inflight_store_mib": -1}, "max_inflight_store_mib must be >= 0"),
         ({"contiguous_alloc_scan_factor": "-3"}, "contiguous_alloc_scan_factor"),
+        ({"lru_refresh": 3}, "lru_refresh must be 0, 1 or 2"),
         ({"max_inflight_load_runs": 12}, "max_inflight_load_runs needs"),
     ],
 )
@@ -486,6 +494,8 @@ _SERVED = {
     "max_inflight_load_mib": 128,
     "max_inflight_store_mib": 16,
     "max_inflight_load_runs": 12,
+    "lru_refresh": 2,
+    "touch_on_finish": True,
 }
 
 
@@ -531,6 +541,7 @@ def test_spec_parses_the_keys_and_hands_them_to_the_manager(
         spec.get_manager()
     kwargs = manager_cls.call_args.kwargs
     assert kwargs["host_order_dma"] is True
+    assert kwargs["lru_refresh_on_store"] is True
     assert kwargs["max_inflight_load_sub_blocks"] == load_sub_blocks
     assert kwargs["max_inflight_store_sub_blocks"] == store_sub_blocks
     assert kwargs["max_inflight_load_runs"] == 12
