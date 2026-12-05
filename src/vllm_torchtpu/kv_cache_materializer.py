@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from vllm.v1.kv_cache_interface import (
@@ -31,9 +31,44 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 
+if TYPE_CHECKING:
+    from vllm.v1.attention.backend import AttentionBackend
+
+
+def _require_single_active_group[T](active_groups: Sequence[T]) -> T:
+    if len(active_groups) != 1:
+        raise NotImplementedError(
+            "VLLM_TPU_BLOCK_MAJOR_KV=1 requires a single uniform attention group"
+        )
+    return active_groups[0]
+
+
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 
 type LayerKVCache = torch.Tensor | list[torch.Tensor]
+
+
+@dataclass(frozen=True)
+class DenseBlockMajorBundle:
+    """Contiguous block-major KV allocation for a uniform all-attention model."""
+
+    bundle: torch.Tensor
+    layer_index_by_name: Mapping[str, int]
+    layer_views: Mapping[str, torch.Tensor]
+
+    def to_pool_layout(
+        self,
+        shared_kv_cache_layers: Mapping[str, str] | None = None,
+    ) -> BlockMajorPoolLayout:
+        pool_index = dict(self.layer_index_by_name)
+        for name, target in (shared_kv_cache_layers or {}).items():
+            pool_index[name] = pool_index[target]
+        return BlockMajorPoolLayout(
+            num_blocks=self.bundle.shape[0],
+            num_pools=self.bundle.shape[1],
+            split=1,
+            pool_index_by_layer=pool_index,
+        )
 
 
 @dataclass(frozen=True)
@@ -47,6 +82,10 @@ class MaterializedKVCache:
     # (see `vllm_torchtpu.block_major_pool`), in which case `raw_tensors`
     # contains only that merged pool.
     bm_pool_layout: BlockMajorPoolLayout | None = None
+    # Populated when an all-attention config is materialized as a dense
+    # block-major bundle; `raw_tensors` stays empty so hybrid Mamba hooks stay
+    # no-ops.
+    dense_bundle: DenseBlockMajorBundle | None = None
 
 
 def _storage_ptr(tensor: torch.Tensor) -> int:
@@ -310,6 +349,108 @@ def resolve_block_major_pool_layout(
     )
 
 
+def _allocate_kv_tensor(
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    if dtype in _FP8_DTYPES:
+        return torch.empty(shape, dtype=dtype, device=device)
+    return torch.zeros(shape, dtype=dtype, device=device)
+
+
+def materialize_dense_block_major_bundle(
+    *,
+    kv_cache_config: KVCacheConfig,
+    attn_backend: type["AttentionBackend"],
+    kernel_block_size: int | None = None,
+    device: torch.device,
+) -> DenseBlockMajorBundle:
+    """Allocate a contiguous `(num_blocks, num_layers, *page_shape)` bundle and
+    per-layer views for a uniform non-MLA all-attention config."""
+    from vllm.v1.worker.utils import select_common_block_size
+
+    from vllm_torchtpu.offload.block_major_layout import block_major_layer_indices
+
+    active_group = _require_single_active_group(
+        [
+            group
+            for group in kv_cache_config.kv_cache_groups
+            if not isinstance(
+                _select_representative_kv_cache_spec(group.kv_cache_spec),
+                EncoderOnlyAttentionSpec,
+            )
+        ]
+    )
+    group_spec = active_group.kv_cache_spec
+    if isinstance(group_spec, UniformTypeKVCacheSpecs):
+        leaf_specs = list(group_spec.kv_cache_specs.values())
+    else:
+        leaf_specs = [group_spec]
+    if any(isinstance(s, MLAAttentionSpec) for s in leaf_specs):
+        raise NotImplementedError(
+            "VLLM_TPU_BLOCK_MAJOR_KV=1: MLA attention is not supported "
+            "by the dense block-major KV bundle"
+        )
+    if not all(isinstance(s, AttentionSpec) for s in leaf_specs):
+        raise NotImplementedError(
+            "VLLM_TPU_BLOCK_MAJOR_KV=1: non-attention layers are not supported "
+            "by the dense block-major KV bundle"
+        )
+    attn_specs = [cast(AttentionSpec, s) for s in leaf_specs]
+    if any(compresses_rows(s) for s in attn_specs):
+        raise NotImplementedError(
+            "VLLM_TPU_BLOCK_MAJOR_KV=1: row-compressing attention specs "
+            "(tokens_per_state > 1) are not supported by the dense "
+            "block-major KV bundle"
+        )
+    attn_keys = {
+        (s.block_size, s.num_kv_heads, s.head_size, s.dtype) for s in attn_specs
+    }
+    if len(attn_keys) != 1:
+        raise NotImplementedError(
+            "VLLM_TPU_BLOCK_MAJOR_KV=1: heterogeneous attention "
+            f"specs {attn_keys} cannot share one bundle"
+        )
+    spec = attn_specs[0]
+    if kernel_block_size is None:
+        kernel_block_size = select_common_block_size(
+            spec.block_size, [attn_backend], [spec]
+        )
+    if spec.block_size != kernel_block_size:
+        raise ValueError(
+            "VLLM_TPU_BLOCK_MAJOR_KV=1: device_block_size "
+            f"{spec.block_size} != kernel_block_size {kernel_block_size}; "
+            "the dense block-major bundle requires them to match"
+        )
+    page_shape = tuple(
+        cast(Any, attn_backend).get_kv_cache_shape(
+            1,
+            kernel_block_size,
+            spec.num_kv_heads,
+            spec.head_size,
+            cache_dtype_str=spec.dtype,
+        )
+    )[1:]
+    page_bytes = math.prod(page_shape) * spec.dtype.itemsize
+    indices = block_major_layer_indices(kv_cache_config, page_bytes)
+    num_layers = len(set(indices.values()))
+    # Zero-fill unconditionally (including FP8): batched RPA HEAD_ALONG_SUBLANE
+    # (BLNHC) defaults mask_invalid_v=False, so unwritten slots in a request's
+    # last page must be finite zeros rather than uninitialized memory.
+    bundle = torch.zeros(
+        (kv_cache_config.num_blocks, num_layers, *page_shape),
+        dtype=spec.dtype,
+        device=device,
+    )
+    layer_views = {name: bundle[:, idx] for name, idx in indices.items()}
+    return DenseBlockMajorBundle(
+        bundle=bundle,
+        layer_index_by_name=indices,
+        layer_views=layer_views,
+    )
+
+
 def allocate_raw_kv_cache_tensors(
     kv_cache_config: KVCacheConfig,
     device: torch.device,
@@ -372,11 +513,7 @@ def allocate_raw_kv_cache_tensors(
     else:
         shapes = [region_shape] * num_pools
     for shape in shapes:
-        if spec.dtype in _FP8_DTYPES:
-            raw = torch.empty(shape, dtype=spec.dtype, device=device)
-        else:
-            raw = torch.zeros(shape, dtype=spec.dtype, device=device)
-        raw_tensors.append(raw)
+        raw_tensors.append(_allocate_kv_tensor(shape, spec.dtype, device))
     for layer_name, pool_index in pool_indices.items():
         layer_to_raw[layer_name] = raw_tensors[0 if block_major else pool_index]
     return layer_to_raw, raw_tensors, layout
@@ -572,6 +709,33 @@ def materialize_kv_cache_tensors(
         kv_cache_config=kv_cache_config,
         kernel_block_sizes=kernel_block_sizes,
     )
+    all_attention = all(
+        isinstance(
+            _select_representative_kv_cache_spec(group.kv_cache_spec),
+            AttentionSpec,
+        )
+        for group in kv_cache_config.kv_cache_groups
+    )
+    if block_major and all_attention:
+        active_group = _require_single_active_group(
+            [
+                group
+                for group_list in attn_groups
+                for group in group_list
+                if kernel_block_size_by_gid.get(group.kv_cache_group_id) is not None
+            ]
+        )
+        dense_bundle = materialize_dense_block_major_bundle(
+            kv_cache_config=kv_cache_config,
+            attn_backend=active_group.backend,
+            kernel_block_size=kernel_block_size_by_gid[active_group.kv_cache_group_id],
+            device=device,
+        )
+        return MaterializedKVCache(
+            kv_caches=dict(dense_bundle.layer_views),
+            raw_tensors=[],
+            dense_bundle=dense_bundle,
+        )
     if _can_allocate_attention_cache_directly(kv_cache_config):
         placements = {
             name: (tensor.offset + index * tensor.layer_stride, tensor.block_stride)

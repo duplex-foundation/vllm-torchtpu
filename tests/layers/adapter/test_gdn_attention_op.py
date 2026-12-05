@@ -70,6 +70,7 @@ def _vllm_config(
         ),
         cache_config=SimpleNamespace(
             block_size=block_size,
+            kv_cache_layout=None,
             mamba_block_size=4096,
             mamba_page_size_padded=mamba_page_size_padded,
             mamba_cache_mode=None,
