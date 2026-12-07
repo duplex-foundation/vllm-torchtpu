@@ -53,6 +53,7 @@ def get_cpu_weight_loader_hook(
         *args: Any,
         **kwargs: Any,
     ) -> bool:
+        global_expert_id = expert_id
         local_expert_id = layer._map_global_expert_id_to_local_expert_id(expert_id)
         if local_expert_id == -1:
             return False
@@ -74,7 +75,7 @@ def get_cpu_weight_loader_hook(
                     loaded_weight,
                     weight_name,
                     shard_id,
-                    expert_id,
+                    global_expert_id,
                     *args,
                     **kwargs,
                 )
@@ -87,8 +88,17 @@ def get_cpu_weight_loader_hook(
             else:
                 untransposed_shape = shape
 
+            # Preserve float32 checkpoint scales without silent bf16 truncation.
+            scratch_dtype = (
+                loaded_weight.dtype
+                if (
+                    "weight_scale" in weight_name
+                    and loaded_weight.dtype == torch.float32
+                )
+                else param.dtype
+            )
             param._cpu_scratch = Parameter(
-                torch.empty(untransposed_shape, dtype=param.dtype, device="cpu"),
+                torch.empty(untransposed_shape, dtype=scratch_dtype, device="cpu"),
                 requires_grad=False,
             )
 
@@ -130,10 +140,14 @@ def get_cpu_weight_loader_hook(
             return True
 
         elif "w2_weight_scale" in weight_name:
-            # Shard along dim 1
-            loaded_per_rank = loaded_weight.shape[1] // tp_size
-            start = loaded_per_rank * tp_rank
-            weight_shard = loaded_weight[:, start : start + loaded_per_rank]
+            # Per-channel w2 scales ([H, 1]) are replicated across TP ranks;
+            # group-wise w2 scales ([H, num_groups]) are sharded along dim 1.
+            if loaded_weight.shape[1] == 1 and cpu_scratch.shape[2] == 1:
+                weight_shard = loaded_weight
+            else:
+                loaded_per_rank = loaded_weight.shape[1] // tp_size
+                start = loaded_per_rank * tp_rank
+                weight_shard = loaded_weight[:, start : start + loaded_per_rank]
 
             cpu_scratch.data[expert_id].copy_(weight_shard)
             return True

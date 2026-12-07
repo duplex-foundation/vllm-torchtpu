@@ -64,6 +64,41 @@ class VllmCompressedTensorsMoEMethod(CompressedTensorsMoEMethod):
         all_scheme_dicts = [
             quant_config.get_scheme_dict(layer, name) for name in unfused_names
         ]
+        gate_scheme, up_scheme, down_scheme = all_scheme_dicts
+
+        # Have to keep the imports here to prevent circular import
+        from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+            _build_fp8_config,
+            _is_int4_w4aN,
+            _is_weight_fp8,
+        )
+
+        # Allow asymmetric w13 vs w2 INT4 weight granularity (e.g., w13 group_size=512
+        # with w2 per-channel when intermediate_size_per_partition is not divisible by
+        # w13's group_size), as long as gate/up match and all projections use W4A* INT4
+        # with the same activation scheme.
+        if (
+            gate_scheme is not None
+            and gate_scheme == up_scheme
+            and down_scheme is not None
+            and down_scheme != gate_scheme
+        ):
+            w13_quant = cast("QuantizationArgs | None", gate_scheme.get("weights"))
+            w2_quant = cast("QuantizationArgs | None", down_scheme.get("weights"))
+            w13_in = cast(
+                "QuantizationArgs | None", gate_scheme.get("input_activations")
+            )
+            w2_in = cast(
+                "QuantizationArgs | None", down_scheme.get("input_activations")
+            )
+            if _is_int4_w4aN(w13_quant) and _is_int4_w4aN(w2_quant) and w13_in == w2_in:
+                return VllmCompressedTensorsW4A16MoEMethod(
+                    cast("QuantizationArgs", w13_quant),
+                    w13_in,
+                    quant_config.get_moe_config(layer),
+                    w2_weight_quant=cast("QuantizationArgs", w2_quant),
+                )
+
         scheme_dict = all_scheme_dicts.pop()
 
         # multiple schemes found
@@ -83,13 +118,6 @@ class VllmCompressedTensorsMoEMethod(CompressedTensorsMoEMethod):
         weight_quant = cast("QuantizationArgs", scheme_dict.get("weights"))
         input_quant = cast(
             "QuantizationArgs | None", scheme_dict.get("input_activations")
-        )
-
-        # Have to keep the imports here to prevent circular import
-        from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
-            _build_fp8_config,
-            _is_int4_w4aN,
-            _is_weight_fp8,
         )
 
         # 1. Dispatch W4A16 MoE

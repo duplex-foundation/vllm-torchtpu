@@ -51,6 +51,111 @@ from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_ten
     requantize_int4_to_fp4_weights,
     requantize_int4_weights,
 )
+from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
+
+_repack_int4_packed_to_fp4_carrier_op: object | None = None
+_concat_fp4_pair_op: object | None = None
+
+
+def _concat_fp4_experts(chunks: list[torch.Tensor]) -> torch.Tensor:
+    """Concatenates float4_e2m1fn_x2 expert chunks via pairwise tree reduction."""
+    if len(chunks) == 1:
+        return chunks[0]
+    if chunks[0].device.type == "cpu":
+        return torch.cat([c.view(torch.uint8) for c in chunks], dim=0).view(
+            torch.float4_e2m1fn_x2
+        )
+    global _concat_fp4_pair_op
+    if _concat_fp4_pair_op is None:
+        from torch_tpu._internal import pallas
+
+        def _cat2(a: jax.Array, b: jax.Array) -> jax.Array:
+            return jnp.concatenate([a, b], axis=0)
+
+        op = pallas.jax_op("pallas::w4a16_fp4_concat_experts_pair", _cat2)
+        op.register_fake(
+            lambda a, b: torch.empty(
+                (a.shape[0] + b.shape[0], *a.shape[1:]),
+                dtype=a.dtype,
+                device=a.device,
+            )
+        )
+        _concat_fp4_pair_op = op
+    cur = list(chunks)
+    while len(cur) > 1:
+        nxt: list[torch.Tensor] = []
+        for i in range(0, len(cur), 2):
+            if i + 1 < len(cur):
+                nxt.append(_concat_fp4_pair_op(cur[i], cur[i + 1]))  # type: ignore[misc]
+            else:
+                nxt.append(cur[i])
+        cur = nxt
+    return cur[0]
+
+
+def _repack_signed_int4_int32_to_fp4_carrier(
+    w_packed_s4: torch.Tensor,
+    target_device: torch.device,
+    chunk_experts: int = 64,
+) -> torch.Tensor:
+    """Bit-repack [E, N, K/8] signed-nibble int32 -> [E, K, N/2] float4_e2m1fn_x2.
+
+    Performs pure bit unpacking/transposing with zero dequantization or
+    requantization, chunked along experts to bound peak TPU HBM.
+    """
+    num_experts, n_dim, k_div_8 = w_packed_s4.shape
+    k_dim = k_div_8 * 8
+    if n_dim % 2 != 0:
+        raise ValueError(
+            f"routing_moe INT4 carrier packing requires even N dim, got {n_dim}."
+        )
+
+    if target_device.type == "cpu":
+        shifts = torch.arange(0, 32, 4, dtype=torch.int32)
+        nibbles = ((w_packed_s4.unsqueeze(-1) >> shifts) & 0xF).reshape(
+            num_experts, n_dim, k_dim
+        )
+        nibbles_kn = nibbles.transpose(1, 2).contiguous().to(torch.uint8)
+        low = nibbles_kn[..., 0::2] & 0x0F
+        high = (nibbles_kn[..., 1::2] & 0x0F) << 4
+        return (low | high).contiguous().view(torch.float4_e2m1fn_x2)
+
+    global _repack_int4_packed_to_fp4_carrier_op
+    if _repack_int4_packed_to_fp4_carrier_op is None:
+        from torch_tpu._internal import pallas
+
+        def _repack_fn(x: jax.Array) -> jax.Array:
+            # x: [e, N, K//8] int32 holding 8 two's-complement signed 4-bit
+            # nibbles in little-endian order along K.
+            shifts = jnp.arange(0, 32, 4, dtype=jnp.int32)
+            u4 = (x[..., None] >> shifts) & 0xF
+            s4 = jnp.where(u4 >= 8, u4 - 16, u4).reshape(
+                x.shape[0], x.shape[1], x.shape[2] * 8
+            )
+            return jax.lax.bitcast_convert_type(
+                jnp.transpose(s4, (0, 2, 1)).astype(jnp.int4),
+                jnp.float4_e2m1fn,
+            )
+
+        op = pallas.jax_op("pallas::repack_ct_int4_to_fp4_carrier", _repack_fn)
+        op.register_fake(
+            lambda x: torch.empty(
+                (x.shape[0], x.shape[2] * 8, x.shape[1] // 2),
+                dtype=torch.float4_e2m1fn_x2,
+                device=x.device,
+            )
+        )
+        _repack_int4_packed_to_fp4_carrier_op = op
+
+    chunks: list[torch.Tensor] = []
+    for start in range(0, num_experts, chunk_experts):
+        end = min(start + chunk_experts, num_experts)
+        sub_dev = w_packed_s4[start:end].contiguous().to(target_device)
+        out_chunk = _repack_int4_packed_to_fp4_carrier_op(sub_dev)  # type: ignore[misc]
+        synchronize_tensors([out_chunk])
+        del sub_dev
+        chunks.append(out_chunk)
+    return _concat_fp4_experts(chunks)
 
 if TYPE_CHECKING:
     from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.utils import (  # noqa: E501
@@ -77,21 +182,27 @@ class VllmCompressedTensorsW4A16MoEMethod(
         input_quant: QuantizationArgs | None,
         moe: FusedMoEConfig,
         layer_name: str | None = None,
+        w2_weight_quant: QuantizationArgs | None = None,
     ):
         # Skip CompressedTensorsWNA16MoEMethod.__init__ (GPU backend assertion)
         FusedMoEMethodBase.__init__(self, moe)
         self.weight_quant = weight_quant
+        self.w2_weight_quant = w2_weight_quant or weight_quant
         self.input_quant = input_quant
         self.num_bits = int(getattr(weight_quant, "num_bits", 4))
         # vLLM types packed_factor as Fraction; the TPU kernel uses an int.
         # pyrefly: ignore[bad-assignment]
         self.packed_factor = 32 // self.num_bits
         self.strategy = getattr(weight_quant, "strategy", "group")
+        self.w2_strategy = getattr(self.w2_weight_quant, "strategy", "group")
         self.symmetric = bool(getattr(weight_quant, "symmetric", True))
         self.actorder = getattr(weight_quant, "actorder", None)
         group_size = getattr(weight_quant, "group_size", None)
         self.group_size = -1 if group_size is None else int(group_size)
+        w2_group_size = getattr(self.w2_weight_quant, "group_size", None)
+        self.w2_group_size = -1 if w2_group_size is None else int(w2_group_size)
         self.is_transposed = True
+        self._use_fp4_carrier_for_int4 = False
 
         # State the skipped upstream __init__ would have produced by selecting
         # a GPU/CPU WNA16 backend. The TPU path runs its own GMM kernel and has
@@ -112,6 +223,20 @@ class VllmCompressedTensorsW4A16MoEMethod(
         self.is_marlin = False
         self.input_dtype = torch.bfloat16
         self.moe_kernel = None
+
+    def enable_routing_moe_int4_carrier(self) -> None:
+        """Pack pre-quantized INT4 weights as float4_e2m1fn_x2 for routing_moe."""
+        self._use_fp4_carrier_for_int4 = True
+
+    @property
+    def routing_moe_target_bitcast_weight_dtype(self) -> str | None:
+        """Target 4-bit weight dtype name when carried as float4_e2m1fn_x2."""
+        return "int4" if self._use_fp4_carrier_for_int4 else None
+
+    @property
+    def routing_moe_acc_dtype(self) -> str | None:
+        """Preferred Tokamax routing_gmm accumulator dtype name."""
+        return "float32"
 
     @property
     def is_monolithic(self) -> bool:
@@ -146,20 +271,23 @@ class VllmCompressedTensorsW4A16MoEMethod(
         return parameter.data if scratch is None else scratch.data
 
     def _validate_w4a16_scheme(self) -> None:
-        scheme = self.weight_quant
+        for scheme in (self.weight_quant, self.w2_weight_quant):
+            num_bits = int(scheme.num_bits)
+            quant_type = getattr(scheme, "type", None)
+            if (
+                quant_type is None
+                or "int" not in str(quant_type).lower()
+                or num_bits != 4
+            ):
+                raise NotImplementedError(
+                    "TPU W4A16 MoE supports integer INT4 weights only; "
+                    f"received quantization type {quant_type!r}. num_bits {num_bits}"
+                )
 
-        num_bits = int(scheme.num_bits)
-        quant_type = getattr(scheme, "type", None)
-        if quant_type is None or "int" not in str(quant_type).lower() or num_bits != 4:
-            raise NotImplementedError(
-                "TPU W4A16 MoE supports integer INT4 weights only; "
-                f"received quantization type {quant_type!r}. num_bits {num_bits}"
-            )
-
-        if not bool(getattr(scheme, "symmetric", False)):
-            raise NotImplementedError(
-                "TPU W4A16 MoE currently supports symmetric INT4 only."
-            )
+            if not bool(getattr(scheme, "symmetric", False)):
+                raise NotImplementedError(
+                    "TPU W4A16 MoE currently supports symmetric INT4 only."
+                )
 
     def _validate_int32_weight_carriers(self, layer: torch.nn.Module) -> None:
         for param_name in self._PACKED_WEIGHT_NAMES:
@@ -190,21 +318,31 @@ class VllmCompressedTensorsW4A16MoEMethod(
         self._validate_w4a16_scheme()
 
         if self.strategy == "channel":
-            num_groups_w2 = num_groups_w13 = 1
+            num_groups_w13 = 1
         else:
             if self.group_size is None or self.group_size <= 0:
                 raise ValueError(f"Invalid group_size for W4A16 MoE: {self.group_size}")
-            if (
-                hidden_size % self.group_size != 0
-                or intermediate_size_per_partition % self.group_size != 0
-            ):
+            if hidden_size % self.group_size != 0:
                 raise ValueError(
-                    f"hidden_size ({hidden_size}) and intermediate_size_per_partition "
-                    f"({intermediate_size_per_partition}) must be divisible by "
+                    f"hidden_size ({hidden_size}) must be divisible by "
                     f"group_size ({self.group_size})"
                 )
             num_groups_w13 = hidden_size // self.group_size
-            num_groups_w2 = intermediate_size_per_partition // self.group_size
+
+        if self.w2_strategy == "channel":
+            num_groups_w2 = 1
+        else:
+            if self.w2_group_size is None or self.w2_group_size <= 0:
+                raise ValueError(
+                    f"Invalid w2 group_size for W4A16 MoE: {self.w2_group_size}"
+                )
+            if intermediate_size_per_partition % self.w2_group_size != 0:
+                raise ValueError(
+                    f"intermediate_size_per_partition "
+                    f"({intermediate_size_per_partition}) must be divisible by "
+                    f"w2 group_size ({self.w2_group_size})"
+                )
+            num_groups_w2 = intermediate_size_per_partition // self.w2_group_size
 
         layer.num_groups_w13 = num_groups_w13
         layer.num_groups_w2 = num_groups_w2
@@ -313,6 +451,118 @@ class VllmCompressedTensorsW4A16MoEMethod(
 
         del w_raw, s_raw, w_out, s_out
 
+    def _process_routing_moe_weights(self, layer: "TpuRoutedExperts") -> None:
+        """Repack pre-quantized INT4 checkpoint weights into routing_moe layout.
+
+        Skips all dequantization and requantization: flips the offset-8 sign bit
+        via XOR 0x88888888, pads intermediate dims to 128-alignment, and bit-repacks
+        into Tokamax routing_moe's float4_e2m1fn_x2 carrier with float32 4D scales.
+        """
+        activation_str = self._set_tpu_activation(layer)
+        target_device = layer.w13_weight_packed.device
+
+        w13_raw = self._loaded_data(layer.w13_weight_packed)
+        s13_raw = self._loaded_data(layer.w13_weight_scale)
+        w2_raw = self._loaded_data(layer.w2_weight_packed)
+        s2_raw = self._loaded_data(layer.w2_weight_scale)
+
+        for p in (
+            layer.w13_weight_packed,
+            layer.w13_weight_scale,
+            layer.w2_weight_packed,
+            layer.w2_weight_scale,
+        ):
+            if hasattr(p, "_cpu_scratch"):
+                delattr(p, "_cpu_scratch")
+
+        # 1. Convert offset-8 nibbles [0..15] to 2's-complement signed INT4 [-8..7]
+        # so zero padding is simply 0x00000000.
+        w13_s4 = w13_raw.bitwise_xor(self._INT4_SIGN_XOR)
+        w2_s4 = w2_raw.bitwise_xor(self._INT4_SIGN_XOR)
+        del w13_raw, w2_raw
+
+        if activation_str == "swigluoai":
+            w13_s4 = torch.cat([w13_s4[:, ::2, :], w13_s4[:, 1::2, :]], dim=1)
+            s13_raw = torch.cat([s13_raw[:, ::2, :], s13_raw[:, 1::2, :]], dim=1)
+
+        # 2. Pad intermediate dim to 128 alignment for TPU MXU tiling (matches fp8.py).
+        half = w13_s4.shape[1] // 2
+        aligned_half = (half + 127) // 128 * 128
+        if aligned_half != half:
+            pad_n = aligned_half - half
+            pad_w = w13_s4.new_zeros(w13_s4.shape[0], pad_n, w13_s4.shape[2])
+            w13_s4 = torch.cat(
+                [w13_s4[:, :half, :], pad_w, w13_s4[:, half:, :], pad_w], dim=1
+            ).contiguous()
+            pad_s = s13_raw.new_zeros(s13_raw.shape[0], pad_n, s13_raw.shape[2])
+            s13_raw = torch.cat(
+                [s13_raw[:, :half, :], pad_s, s13_raw[:, half:, :], pad_s], dim=1
+            ).contiguous()
+
+        inter = w2_s4.shape[2] * self.packed_factor
+        aligned_inter = (inter + 127) // 128 * 128
+        if aligned_inter != inter:
+            if s2_raw.shape[2] != 1:
+                raise ValueError(
+                    "Pre-quantized routing_moe w2 padding requires per-channel w2 "
+                    f"scales when intermediate_size_per_partition ({inter}) is not "
+                    f"128-aligned; got w2 scale groups={s2_raw.shape[2]}."
+                )
+            pad_k_words = (aligned_inter - inter) // self.packed_factor
+            pad_w2 = w2_s4.new_zeros(w2_s4.shape[0], w2_s4.shape[1], pad_k_words)
+            w2_s4 = torch.cat([w2_s4, pad_w2], dim=2).contiguous()
+
+        # 3. Bit-repack [E, N, K/8] -> [E, K, N/2] float4_e2m1fn_x2 and 4D scales.
+        w13_carrier = _repack_signed_int4_int32_to_fp4_carrier(w13_s4, target_device)
+        del w13_s4
+        w13_scale = fresh_buffer(
+            s13_raw.transpose(1, 2)
+            .contiguous()
+            .to(dtype=torch.float32, device=target_device)
+            .unsqueeze(2)
+        )
+        del s13_raw
+
+        w2_carrier = _repack_signed_int4_int32_to_fp4_carrier(w2_s4, target_device)
+        del w2_s4
+        w2_scale = fresh_buffer(
+            s2_raw.transpose(1, 2)
+            .contiguous()
+            .to(dtype=torch.float32, device=target_device)
+            .unsqueeze(2)
+        )
+        del s2_raw
+
+        for old_attr in (
+            "w13_weight_packed",
+            "w2_weight_packed",
+            "w13_weight_scale",
+            "w2_weight_scale",
+            "w13_weight_shape",
+            "w2_weight_shape",
+        ):
+            if hasattr(layer, old_attr):
+                delattr(layer, old_attr)
+
+        layer.w13_weight = torch.nn.Parameter(w13_carrier, requires_grad=False)
+        layer.w2_weight = torch.nn.Parameter(w2_carrier, requires_grad=False)
+        layer.w13_weight_scale_inv = torch.nn.Parameter(w13_scale, requires_grad=False)
+        layer.w2_weight_scale_inv = torch.nn.Parameter(w2_scale, requires_grad=False)
+        layer.w13_bias = None
+        layer.w2_bias = None
+        layer._rhs_quant_dtype = jnp.int4
+
+        if layer.w13_weight.device.type == "tpu":
+            synchronize_tensors(
+                [
+                    layer.w13_weight,
+                    layer.w2_weight,
+                    layer.w13_weight_scale_inv,
+                    layer.w2_weight_scale_inv,
+                ]
+            )
+        release_memory_to_os()
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Process W4 MoE weights after loading.
         Loads weight and transposes it to match the layout required by gmm_v2.
@@ -323,6 +573,10 @@ class VllmCompressedTensorsW4A16MoEMethod(
         layer = cast("TpuRoutedExperts", layer)
         self._validate_w4a16_scheme()
         self._validate_int32_weight_carriers(layer)
+
+        if self._use_fp4_carrier_for_int4:
+            self._process_routing_moe_weights(layer)
+            return
 
         in_group_size = getattr(self.weight_quant, "group_size", None)
         in_group_size = int(in_group_size) if in_group_size is not None else None

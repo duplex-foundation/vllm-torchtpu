@@ -844,3 +844,207 @@ def test_w4a16_requantize_to_fp4():
     torch.testing.assert_close(
         layer.w13_weight_scale.cpu(), w13_scale_expected_transposed.cpu()
     )
+
+
+def test_routing_moe_asymmetric_w13_group_w2_channel_zero_requant():
+    """Verify Qwen4Exp routing_moe pre-quantized INT4 loading (w13 b=512, w2 channel).
+
+    Tests asymmetric w13/w2 dispatch, TP=2 w2 per-channel scale replication,
+    float32 scale preservation, 128-aligned zero padding (320 -> 384), and
+    bit-exact packing into Tokamax's [E, K, N/2] float4_e2m1fn_x2 carrier.
+    """
+    from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+        VllmCompressedTensorsConfig,
+    )
+    from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe import (  # noqa: E501
+        VllmCompressedTensorsMoEMethod,
+    )
+
+    def _pack_signed_int4_carrier(q_kmajor: torch.Tensor) -> torch.Tensor:
+        u8 = q_kmajor.to(torch.uint8)
+        low = u8[..., 0::2] & 0x0F
+        high = (u8[..., 1::2] & 0x0F) << 4
+        return (low | high).contiguous().view(torch.float4_e2m1fn_x2)
+
+    torch.manual_seed(42)
+    num_experts = 4
+    hidden_size = 512  # 1 group of 512 (or 2 groups of 256)
+    group_size_w13 = 256
+    inter_global = 640
+    tp_size = 2
+    tp_rank = 1
+    inter_local = inter_global // tp_size  # 320 -> pads to 384
+
+    qc_dict = {
+        "quant_method": "compressed-tensors",
+        "format": "pack-quantized",
+        "quantization_status": "compressed",
+        "ignore": ["lm_head"],
+        "config_groups": {
+            "group_0": {
+                "targets": [
+                    "re:^model\\.layers\\.\\d+\\.mlp\\.experts\\.\\d+\\.(gate_proj|up_proj)$"
+                ],
+                "format": "pack-quantized",
+                "weights": {
+                    "type": "int",
+                    "num_bits": 4,
+                    "symmetric": True,
+                    "strategy": "group",
+                    "group_size": group_size_w13,
+                    "dynamic": False,
+                },
+                "input_activations": {
+                    "type": "float",
+                    "num_bits": 8,
+                    "symmetric": True,
+                    "strategy": "token",
+                    "dynamic": True,
+                },
+            },
+            "group_1": {
+                "targets": [
+                    "re:^model\\.layers\\.\\d+\\.mlp\\.experts\\.\\d+\\.down_proj$"
+                ],
+                "format": "pack-quantized",
+                "weights": {
+                    "type": "int",
+                    "num_bits": 4,
+                    "symmetric": True,
+                    "strategy": "channel",
+                    "group_size": None,
+                    "dynamic": False,
+                },
+                "input_activations": {
+                    "type": "float",
+                    "num_bits": 8,
+                    "symmetric": True,
+                    "strategy": "token",
+                    "dynamic": True,
+                },
+            },
+        },
+    }
+
+    quant_cfg = VllmCompressedTensorsConfig.from_config(qc_dict)
+    moe_config = MagicMock()
+    moe_config.tp_size = tp_size
+    moe_config.tp_rank = tp_rank
+    moe_config.experts_per_token = 2
+    moe_config.activation = FakeActivation("silu")
+    moe_config.moe_parallel_config = MagicMock(use_ep=False)
+    moe_config.is_act_and_mul = True
+
+    layer = FakeRoutedExperts()
+    layer.activation = FakeActivation("silu")
+    layer.moe_config = moe_config
+    layer._map_global_expert_id_to_local_expert_id = lambda e: e
+
+    with patch.object(quant_cfg, "get_moe_config", return_value=moe_config):
+        method = VllmCompressedTensorsMoEMethod.get_moe_method(
+            quant_cfg, layer, "model.layers.0.mlp.experts"
+        )
+
+    assert isinstance(method, VllmCompressedTensorsW4A16MoEMethod)
+    assert method.group_size == group_size_w13
+    assert method.w2_strategy == "channel"
+
+    method.create_weights(
+        layer,
+        num_experts=num_experts,
+        hidden_size=hidden_size,
+        intermediate_size_per_partition=inter_local,
+        params_dtype=torch.bfloat16,
+    )
+    # Qwen4ExpSparseMoeBlock enables the routing_moe carrier after create_weights().
+    assert method.routing_moe_target_bitcast_weight_dtype is None
+    method.enable_routing_moe_int4_carrier()
+    assert method.routing_moe_target_bitcast_weight_dtype == "int4"
+    assert method.routing_moe_acc_dtype == "float32"
+
+    loader = layer.w13_weight_packed.weight_loader
+    ref_w13_q_list = []
+    ref_w13_s_list = []
+    ref_w2_q_list = []
+    ref_w2_s_list = []
+
+    for e in range(num_experts):
+        w1_f = torch.randn(inter_global, hidden_size, dtype=torch.float32)
+        w3_f = torch.randn(inter_global, hidden_size, dtype=torch.float32)
+        w2_f = torch.randn(hidden_size, inter_global, dtype=torch.float32)
+
+        p1, s1, _ = quantize_and_pack_shard_w4(w1_f, group_size=group_size_w13)
+        p3, s3, _ = quantize_and_pack_shard_w4(w3_f, group_size=group_size_w13)
+        p2, s2, _ = quantize_and_pack_shard_w4(w2_f, group_size=inter_global)
+        s1, s3, s2 = s1.float(), s3.float(), s2.float()
+
+        loader(layer.w13_weight_packed, p1, "w13_weight_packed", "w1", e)
+        loader(layer.w13_weight_packed, p3, "w13_weight_packed", "w3", e)
+        loader(layer.w13_weight_scale, s1, "w13_weight_scale", "w1", e)
+        loader(layer.w13_weight_scale, s3, "w13_weight_scale", "w3", e)
+        loader(layer.w2_weight_packed, p2, "w2_weight_packed", "w2", e)
+        loader(layer.w2_weight_scale, s2, "w2_weight_scale", "w2", e)
+
+        # Compute expected signed INT4 reference for tp_rank=1
+        n0, n1 = tp_rank * inter_local, (tp_rank + 1) * inter_local
+        q1 = torch.round(
+            w1_f[n0:n1].reshape(inter_local, -1, group_size_w13)
+            / s1[n0:n1].unsqueeze(-1)
+        ).clamp(-8, 7).reshape(inter_local, hidden_size).to(torch.int8)
+        q3 = torch.round(
+            w3_f[n0:n1].reshape(inter_local, -1, group_size_w13)
+            / s3[n0:n1].unsqueeze(-1)
+        ).clamp(-8, 7).reshape(inter_local, hidden_size).to(torch.int8)
+        pad_q = torch.zeros(64, hidden_size, dtype=torch.int8)
+        ref_w13_q_list.append(torch.cat([q1, pad_q, q3, pad_q], dim=0))
+        pad_s = torch.zeros(64, s1.shape[1], dtype=torch.float32)
+        ref_w13_s_list.append(torch.cat([s1[n0:n1], pad_s, s3[n0:n1], pad_s], dim=0))
+
+        q2_full = torch.round(w2_f / s2).clamp(-8, 7).to(torch.int8)
+        q2_rank = torch.cat(
+            [q2_full[:, n0:n1], torch.zeros(hidden_size, 64, dtype=torch.int8)], dim=1
+        )
+        ref_w2_q_list.append(q2_rank)
+        ref_w2_s_list.append(s2)
+
+    method.process_weights_after_loading(layer)
+
+    # Verify parameter names, dtypes, and shapes for routing_moe
+    assert not hasattr(layer, "w13_weight_packed")
+    assert not hasattr(layer, "w2_weight_packed")
+    assert layer.w13_weight.dtype == torch.float4_e2m1fn_x2
+    assert layer.w2_weight.dtype == torch.float4_e2m1fn_x2
+    assert layer.w13_weight.shape == (num_experts, hidden_size, 384)
+    assert layer.w2_weight.shape == (num_experts, 384, hidden_size // 2)
+    assert layer.w13_weight_scale_inv.dtype == torch.float32
+    assert layer.w2_weight_scale_inv.dtype == torch.float32
+    assert layer.w13_weight_scale_inv.shape == (
+        num_experts,
+        hidden_size // group_size_w13,
+        1,
+        768,
+    )
+    assert layer.w2_weight_scale_inv.shape == (num_experts, 1, 1, hidden_size)
+
+    # Bit-exact carrier & scale parity against direct two's-complement packing
+    ref_w13_kmajor = torch.stack(ref_w13_q_list, dim=0).transpose(1, 2).contiguous()
+    ref_w13_carrier = _pack_signed_int4_carrier(ref_w13_kmajor)
+    ref_w13_scale = (
+        torch.stack(ref_w13_s_list, dim=0).transpose(1, 2).contiguous().unsqueeze(2)
+    )
+    ref_w2_kmajor = torch.stack(ref_w2_q_list, dim=0).transpose(1, 2).contiguous()
+    ref_w2_carrier = _pack_signed_int4_carrier(ref_w2_kmajor)
+    ref_w2_scale = (
+        torch.stack(ref_w2_s_list, dim=0).transpose(1, 2).contiguous().unsqueeze(2)
+    )
+
+    assert torch.equal(
+        layer.w13_weight.view(torch.uint8), ref_w13_carrier.view(torch.uint8)
+    )
+    assert torch.equal(
+        layer.w2_weight.view(torch.uint8), ref_w2_carrier.view(torch.uint8)
+    )
+    torch.testing.assert_close(
+        layer.w13_weight_scale_inv, ref_w13_scale, atol=0, rtol=0
+    )
+    torch.testing.assert_close(layer.w2_weight_scale_inv, ref_w2_scale, atol=0, rtol=0)
